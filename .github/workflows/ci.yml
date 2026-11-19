@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: extensions/pig-pwr/go.mod
+      - name: Test
+        run: go -C extensions/pig-pwr test ./internal/awake/...
+      - name: Vet
+        run: go -C extensions/pig-pwr vet ./internal/awake/...
+      - name: Cross-compile every backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in windows/amd64 windows/386 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 freebsd/amd64; do
+            echo "== $target"
+            GOOS=${target%/*} GOARCH=${target#*/} go -C extensions/pig-pwr build ./internal/awake/
+          done
+
+  package:
+    name: package (validate + pack)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: extensions/pig-pwr/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pig
+        run: npm install -g @pi-in-go/pig
+      - name: Validate the Package manifest
+        run: pig package validate . --json
+      - name: Build and register the extension
+        run: pig install ./extensions/pig-pwr --validate-only --json
+      - name: Show what npm would publish
+        run: npm pack --dry-run

@@ -1,0 +1,29 @@
+{
+  "name": "pig-pwr",
+  "version": "0.1.0",
+  "description": "Keep the computer awake while a Pig run is active: SetThreadExecutionState on Windows, caffeinate on macOS, systemd-inhibit on Linux.",
+  "keywords": [
+    "pig-package",
+    "pig-extension",
+    "keep-awake",
+    "nosleep",
+    "power"
+  ],
+  "license": "MIT",
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "extensions/*"
+    ]
+  },
+  "scripts": {
+    "test": "go -C extensions/pig-pwr test ./internal/awake/...",
+    "vet": "go -C extensions/pig-pwr vet ./internal/awake/...",
+    "prepublishOnly": "npm test && npm run vet && pig package validate ."
+  }
+}
