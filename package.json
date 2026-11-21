@@ -1,6 +1,6 @@
 {
   "name": "pig-pwr",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Keep the computer awake while a Pig run is active: SetThreadExecutionState on Windows, caffeinate on macOS, systemd-inhibit on Linux.",
   "keywords": [
     "pig-package",

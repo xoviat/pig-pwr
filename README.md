@@ -36,7 +36,7 @@ pig -e ./pig-pwr/extensions/pig-pwr   # or load it for one run
 ```
 
 Then start a session (or `/reload`) and check the footer: while a run is
-active the status line reads `pig-pwr: keeping the system awake`, and it clears
+active the status line shows the `⚡` icon, and it clears
 as soon as the run settles. `/pig-pwr` prints the backend, whether it is
 holding, and the effective settings.
 

@@ -25,6 +25,11 @@ import (
 // statusKey is the footer status line shown while the system is held awake.
 const statusKey = "pig-pwr"
 
+// statusIcon is the whole status line while the system is held awake: one
+// glyph keeps the footer short, and the /pig-pwr command still spells out the
+// backend and settings in words.
+const statusIcon = "⚡"
+
 // Extension builds the pig-pwr factory.
 func Extension() *sdk.Extension {
 	ext := sdk.New("pig-pwr")
@@ -57,7 +62,7 @@ func Extension() *sdk.Extension {
 			// anything else. Either way, never fail the emission.
 			return nil, nil
 		}
-		ctx.SetStatus(statusKey, "pig-pwr: keeping the system awake")
+		ctx.SetStatus(statusKey, statusIcon)
 		return nil, nil
 	})
 
