@@ -192,6 +192,13 @@ pig-pwr/
 9. ⬜ Publish: `npm test && pig package validate . && pig package publish .
    --to npm --yes` (first publish is manual: `npm login`, and add
    `repository`/`bugs`/`homepage` first if npm trusted publishing is wanted).
+10. ✅ pig-bg-tasks busy-watch: subscribe to the plugin's link socket at
+    `session_start` (`internal/bgtasks`); detection **is** the subscription —
+    no socket (plugin absent) or a refused `watch-tasks` (plugin < 0.3.5)
+    means no background hold — and the busy state becomes a second hold
+    reason combined with the run (`internal/awake/reasons.go`), so releasing
+    one never releases the other. Removed the `/pig-pwr` status command while
+    reworking the status line (0.2.0).
 
 ## Open questions
 

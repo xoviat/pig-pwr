@@ -1,9 +1,10 @@
 # pig-pwr
 
-Keep the computer awake while a Pig run is active, so an automatic idle sleep
-cannot interrupt a turn that is still working. Released the moment Pig goes
-idle — and on every exit path, so the machine sleeps normally once the agent is
-gone.
+Keep the computer awake while a Pig run is active — an agent turn, or a
+background task pig-bg-tasks is still running — so an automatic idle sleep
+cannot interrupt work that is still going. Released the moment Pig goes idle
+*and* pig-bg-tasks reports nothing running — and on every exit path, so the
+machine sleeps normally once the agent is gone.
 
 A PiG extension written in Go, published to npm as a PiG Package.
 
@@ -36,9 +37,8 @@ pig -e ./pig-pwr/extensions/pig-pwr   # or load it for one run
 ```
 
 Then start a session (or `/reload`) and check the footer: while a run is
-active the status line shows the `⚡` icon, and it clears
-as soon as the run settles. `/pig-pwr` prints the backend, whether it is
-holding, and the effective settings.
+active — or pig-bg-tasks reports a running task — the status line shows the
+`⚡` icon, and it clears as soon as everything settles.
 
 A Go extension builds on first use, so the host needs a Go toolchain
 (`pig setup go` installs one). Later loads come from the build cache.
@@ -69,14 +69,52 @@ break a session.
 
 | Trigger | Action |
 |---|---|
-| `session_start` | arm the mechanism; warn once when this OS has no backend |
-| `agent_start` | hold: block idle system suspend (and display, if enabled) |
-| `agent_settled` | release (a run settles on abort and error too) |
-| `session_shutdown`, `/reload` | clear, and join the owner goroutine |
+| `session_start` | arm the mechanism; warn once when this OS has no backend; try to subscribe to pig-bg-tasks' task-busy notifications for this session |
+| `agent_start` | add the run as a hold reason: block idle system suspend (and display, if enabled) |
+| `agent_settled` | drop that reason (a run settles on abort and error too) |
+| `task-busy busy=true` (subscription) | add pig-bg-tasks' busy state as a second hold reason |
+| `task-busy busy=false`, or the link closes | drop that reason; the run's reason is untouched |
+| `session_shutdown`, `/reload` | stop the subscription, clear every reason, and join the owner goroutine |
 | process exit | the OS clears it: Windows drops the thread's state, macOS/Linux children watch the extension's pid and exit with it |
 
 "Working" means a run is active, `agent_start` → `agent_settled`, including
-long tool executions.
+long tool executions — **or** pig-bg-tasks has at least one task running. The
+two reasons are combined before they reach the platform: releasing one never
+releases the other, and only the last reason down lets the machine sleep.
+
+## pig-bg-tasks busy-watch
+
+The background-task reason comes from the pig-bg-tasks plugin's link socket,
+and **the subscription itself is the detection** — pig-pwr never inspects
+installs or version numbers:
+
+1. At `session_start` it derives this session's socket the way the plugin does
+   (`<os temp dir>/pig-sandbox-<safe session id>.sock`) and dials it for up to
+   30 s — the plugin starts its listener inside its own `session_start`, whose
+   order relative to pig-pwr's is the host's to choose.
+2. It sends `{"v":1,"op":"watch-tasks"}` and reads the ack. An `ok:true`
+   reply (carrying the current busy snapshot) means the plugin is installed
+   and its version supports the subscription, so pig-pwr proceeds: the
+   the machine immediately, and every following `{"event":"task-busy"}` frame
+   adds or drops the reason.
+3. Anything else means no background-task hold and nothing else changes: no
+   socket (plugin not installed, link down) after the dial window, a refusal
+   such as `unknown op "watch-tasks"` (plugin older than 0.3.5), or a
+   malformed ack. The reason is logged to stderr, the run's hold is
+   unaffected, and pig-pwr stays exactly as it was before.
+4. A closed subscription (session end, plugin reload) drops the reason: a
+   busy state nobody can retract must not keep the machine up.
+
+`internal/bgtasks` speaks that wire; its tests cover the handshake against a
+real AF_UNIX server, and the refusal path was exercised against a live
+0.3.4 link. Against a real 0.3.5 session:
+
+```bash
+PIG_PWR_LIVE_LINK=1 go test -run TestLiveLink -v ./internal/bgtasks
+# SUBSCRIBED pig-sandbox-<id>.sock busy=false
+# EVENT pig-sandbox-<id>.sock busy=true     # a task started
+# EVENT pig-sandbox-<id>.sock busy=false    # it finished
+```
 
 ## What it does not do
 
@@ -90,13 +128,13 @@ long tool executions.
 ## Development
 
 ```bash
-npm test                                  # keeper/settings tests (offline)
+npm test                                  # keeper/reasons/link tests (offline)
 npm run vet
-go -C extensions/pig-pwr vet ./internal/awake/...   # same as npm run vet
+go -C extensions/pig-pwr vet ./internal/...          # same as npm run vet
 
 # cross-compile every backend from any host
 for t in windows/amd64 darwin/arm64 linux/amd64 freebsd/amd64; do
-  GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/pig-pwr build ./internal/awake/
+  GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/pig-pwr build ./internal/...
 done
 
 pig install ./extensions/pig-pwr --validate-only --json   # build + register check
@@ -108,15 +146,22 @@ Layout:
 ```text
 package.json                      # npm Package: keyword pig-package, pi.extensions
 extensions/pig-pwr/               # the Go extension (identity: pig-pwr)
-  extension.go                    # factory: event wiring, settings, status
+  extension.go                    # factory: event wiring, combined hold, status
+  taskwatch.go                    # pig-bg-tasks task-busy subscription + reader
   internal/awake/                 # platform backends + keeper goroutine
     keeper.go                     # the one goroutine that may touch the OS
     engine.go                     # arm/acquire/release/stop, fail-soft
+    reasons.go                    # combine run + task reasons into the one hold
     platform_windows.go           # SetThreadExecutionState on a locked OS thread
     platform_darwin.go            # caffeinate child + pid watch
     platform_linux.go             # systemd-inhibit child + pid watch
     platform_other.go             # probe fails, everything no-ops
     awake_test.go                 # call-sequence tests with a fake backend
+    reasons_test.go               # reason-combination contract
+  internal/bgtasks/               # the pig-bg-tasks link subscription client
+    bgtasks.go                    # endpoint derivation, handshake, event stream
+    bgtasks_test.go               # fake link server: ack, flips, refusal, absence
+    live_test.go                  # manual probe of a real session (opt-in)
 ```
 
 ## Publish

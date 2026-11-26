@@ -18,16 +18,16 @@ jobs:
         with:
           go-version-file: extensions/pig-pwr/go.mod
       - name: Test
-        run: go -C extensions/pig-pwr test ./internal/awake/...
+        run: go -C extensions/pig-pwr test ./internal/...
       - name: Vet
-        run: go -C extensions/pig-pwr vet ./internal/awake/...
+        run: go -C extensions/pig-pwr vet ./internal/...
       - name: Cross-compile every backend
         shell: bash
         run: |
           set -euo pipefail
           for target in windows/amd64 windows/386 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 freebsd/amd64; do
             echo "== $target"
-            GOOS=${target%/*} GOARCH=${target#*/} go -C extensions/pig-pwr build ./internal/awake/
+            GOOS=${target%/*} GOARCH=${target#*/} go -C extensions/pig-pwr build ./internal/...
           done
 
   package:

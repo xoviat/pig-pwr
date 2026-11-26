@@ -1,21 +1,30 @@
-// Package pig_pwr keeps the machine awake while a Pig run is active, so an
-// automatic idle suspend cannot interrupt a turn that is still working.
+// Package pig_pwr keeps the machine awake while a Pig run is active — an
+// agent turn, or a background task pig-bg-tasks is still running — so an
+// automatic idle suspend cannot interrupt work that is still going.
 //
 // The lifecycle contract:
 //
-//	session_start     arm the mechanism and warn once when this OS has no backend
-//	agent_start       SetThreadExecutionState / caffeinate / systemd-inhibit on
-//	agent_settled     release (runs settle on abort and error too)
-//	session_shutdown  clear and join the owner goroutine
+//	session_start     arm the mechanism, warn once when this OS has no
+//	                  backend, and try to subscribe to pig-bg-tasks'
+//	                  task-busy notifications for this session
+//	agent_start       add the run as a hold reason
+//	agent_settled     drop it (runs settle on abort and error too)
+//	task-busy true    add pig-bg-tasks' busy state as a hold reason
+//	task-busy false   drop it; a vanished link drops it too
+//	session_shutdown  stop the subscription, clear every reason, join the
+//	                  owner goroutine
 //
 // Handlers only record intent and return; the platform work happens on one
 // long-lived goroutine owned by the engine, and every failure is logged and
-// swallowed so pig-pwr can never break the run it watches.
+// swallowed so pig-pwr can never break the run it watches. The two hold
+// reasons are combined before they reach the engine, so releasing one never
+// releases the other.
 package pig_pwr
 
 import (
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
@@ -26,8 +35,7 @@ import (
 const statusKey = "pig-pwr"
 
 // statusIcon is the whole status line while the system is held awake: one
-// glyph keeps the footer short, and the /pig-pwr command still spells out the
-// backend and settings in words.
+// glyph keeps the footer short.
 const statusIcon = "⚡"
 
 // Extension builds the pig-pwr factory.
@@ -38,7 +46,20 @@ func Extension() *sdk.Extension {
 		fmt.Fprintln(os.Stderr, "pig-pwr:", message)
 	})
 
+	// The combined hold lives outside the handlers: it is written by the
+	// agent events and by the pig-bg-tasks subscription's reader goroutine
+	// alike, and it owns the status line both report through.
+	var reasons atomic.Pointer[awake.Reasons]
+	var watcher atomic.Pointer[taskWatch]
+
 	ext.OnSessionStart(func(ctx sdk.Context, _ map[string]any) (any, error) {
+		reasons.Store(awake.NewReasons(engine, func(held bool) {
+			if held {
+				ctx.SetStatus(statusKey, statusIcon)
+			} else {
+				ctx.ClearStatus(statusKey)
+			}
+		}))
 		settings := readSettings(ctx)
 		if !settings.Enabled {
 			return nil, nil
@@ -49,6 +70,13 @@ func Extension() *sdk.Extension {
 			return nil, nil
 		}
 		fmt.Fprintln(os.Stderr, "pig-pwr: armed with", engine.Platform())
+		// The pig-bg-tasks busy-watch. Detecting the plugin is the
+		// subscription itself: no link socket (not installed) or a refused
+		// op (too old for watch-tasks) leaves this watch inactive and the
+		// agent-run reason alone. Nothing else inspects installs or versions.
+		if sessionID, err := ctx.GetSessionID(); err == nil && sessionID != "" {
+			watcher.Store(startTaskWatch(ctx, sessionID, reasons.Load()))
+		}
 		return nil, nil
 	})
 
@@ -57,43 +85,37 @@ func Extension() *sdk.Extension {
 		if !settings.Enabled {
 			return nil, nil
 		}
-		if err := engine.Acquire(settings.Display); err != nil {
-			// Unsupported OS already warned at session_start; the engine logs
-			// anything else. Either way, never fail the emission.
-			return nil, nil
+		if r := reasons.Load(); r != nil {
+			// Unsupported OS already warned at session_start; the engine
+			// logs anything else. Either way, never fail the emission.
+			r.Set(awake.ReasonRun, true, settings.Display)
 		}
-		ctx.SetStatus(statusKey, statusIcon)
 		return nil, nil
 	})
 
 	ext.OnEvent(sdk.EventAgentSettled, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		engine.Release()
-		ctx.ClearStatus(statusKey)
+		if r := reasons.Load(); r != nil {
+			r.Set(awake.ReasonRun, false, false)
+		}
 		return nil, nil
 	})
 
 	ext.OnSessionShutdown(func(ctx sdk.Context, _ map[string]any) (any, error) {
-		// Clears the state and joins the owner goroutine; the process is
+		// Stop the subscription first: while it is running it may still
+		// record a busy state, and a reason recorded after Clear would keep
+		// the machine up with nobody left to release it.
+		if w := watcher.Swap(nil); w != nil {
+			w.Stop()
+		}
+		// Clears every reason and joins the owner goroutine; the process is
 		// exiting either way, and a stuck flag would keep the machine up
 		// forever after Pig is gone.
+		if r := reasons.Swap(nil); r != nil {
+			r.Clear()
+		}
 		engine.Stop()
 		ctx.ClearStatus(statusKey)
 		return nil, nil
-	})
-
-	ext.Command("pig-pwr", "Show whether pig-pwr is holding the system awake.", func(ctx sdk.Context, _ string) error {
-		settings := readSettings(ctx)
-		state := "idle"
-		if engine.Held() {
-			state = "holding"
-		}
-		line := fmt.Sprintf("pig-pwr: backend=%s held=%s enabled=%v display=%v",
-			engine.Platform(), state, settings.Enabled, settings.Display)
-		if err := engine.Err(); err != nil {
-			line += " (" + err.Error() + ")"
-		}
-		ctx.Notify(line, "info")
-		return nil
 	})
 
 	return ext

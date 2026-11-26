@@ -1,0 +1,226 @@
+package bgtasks
+
+import (
+	"bufio"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeLink is a stand-in for pig-bg-tasks' link server: it listens on a
+// real AF_UNIX socket and lets each test decide what to answer.
+type fakeLink struct {
+	path string
+
+	mu       sync.Mutex
+	requests []string
+}
+
+// newFakeLink listens on a fresh socket and serves every connection with
+// handle, which owns writing the reply (and may stream events after it).
+// The directory is deliberately short: a Windows AF_UNIX address is
+// capped near 108 bytes, and t.TempDir()'s test-name path can exceed it.
+func newFakeLink(t *testing.T, handle func(conn net.Conn, request string)) *fakeLink {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ppw")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	path := filepath.Join(dir, "pig-sandbox-test.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("listen %s: %v", path, err)
+	}
+	t.Cleanup(func() {
+		_ = listener.Close()
+		_ = os.RemoveAll(dir)
+	})
+
+	link := &fakeLink{path: path}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return // listener closed at test end
+			}
+			go func() {
+				defer conn.Close()
+				line, err := bufio.NewReader(conn).ReadString('\n')
+				if err != nil {
+					return
+				}
+				link.mu.Lock()
+				link.requests = append(link.requests, strings.TrimSpace(line))
+				link.mu.Unlock()
+				handle(conn, strings.TrimSpace(line))
+			}()
+		}
+	}()
+	return link
+}
+
+func (l *fakeLink) recordedRequests() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.requests...)
+}
+
+// fast is a Subscribe option set that keeps the tests quick.
+func fast(stop <-chan struct{}) Options {
+	return Options{
+		DialWindow:   2 * time.Second,
+		DialInterval: 10 * time.Millisecond,
+		AckTimeout:   2 * time.Second,
+		Stop:         stop,
+	}
+}
+
+// TestSubscribeStreamsFlips is the whole contract: the ack snapshots the
+// state, every flip arrives on the same connection, and a closed link
+// ends the subscription with ok=false instead of a hang.
+func TestSubscribeStreamsFlips(t *testing.T) {
+	link := newFakeLink(t, func(conn net.Conn, request string) {
+		if _, err := conn.Write([]byte(`{"v":1,"ok":true,"busy":false}` + "\n")); err != nil {
+			return
+		}
+		conn.Write([]byte(`{"v":1,"event":"task-busy","busy":true}` + "\n"))
+		conn.Write([]byte(`{"v":1,"event":"task-busy","busy":false}` + "\n"))
+		// Returning closes the connection: the subscription ends exactly
+		// the way a stopping link ends it.
+	})
+
+	watch, err := Subscribe(link.path, fast(nil))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer watch.Close()
+
+	if watch.Busy {
+		t.Fatal("ack busy = true, want the snapshot false")
+	}
+	requests := link.recordedRequests()
+	if len(requests) != 1 || requests[0] != `{"v":1,"op":"watch-tasks"}` {
+		t.Fatalf("requests = %q, want one watch-tasks request", requests)
+	}
+
+	if busy, ok := watch.Next(); !ok || !busy {
+		t.Fatalf("first flip = (%v, %v), want (true, true)", busy, ok)
+	}
+	if busy, ok := watch.Next(); !ok || busy {
+		t.Fatalf("second flip = (%v, %v), want (false, true)", busy, ok)
+	}
+
+	// The link closes the connection: the subscription is over, and the
+	// caller learns it instead of waiting for a flip that cannot come.
+	if _, ok := watch.Next(); ok {
+		t.Fatal("Next after the link closed = ok, want false")
+	}
+}
+
+// TestSubscribeAckSnapshotBusy: a task already running at subscribe time
+// is in the ack, so the caller holds from the first moment.
+func TestSubscribeAckSnapshotBusy(t *testing.T) {
+	link := newFakeLink(t, func(conn net.Conn, _ string) {
+		conn.Write([]byte(`{"v":1,"ok":true,"busy":true}` + "\n"))
+	})
+
+	watch, err := Subscribe(link.path, fast(nil))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer watch.Close()
+	if !watch.Busy {
+		t.Fatal("ack busy = false, want true")
+	}
+}
+
+// TestSubscribeRefusedIsReported: a plugin too old for `watch-tasks`
+// answers `unknown op` — the failure must surface so the caller knows the
+// plugin exists but does not support the subscription.
+func TestSubscribeRefusedIsReported(t *testing.T) {
+	link := newFakeLink(t, func(conn net.Conn, _ string) {
+		conn.Write([]byte(`{"v":1,"ok":false,"error":"unknown op \"watch-tasks\""}` + "\n"))
+	})
+
+	watch, err := Subscribe(link.path, fast(nil))
+	if watch != nil {
+		watch.Close()
+		t.Fatal("Subscribe returned a watch, want nil")
+	}
+	if err == nil || !strings.Contains(err.Error(), `unknown op "watch-tasks"`) {
+		t.Fatalf("err = %v, want the server's refusal", err)
+	}
+}
+
+// TestSubscribeMalformedAckIsReported: anything that is not the ack shape
+// is an error, never a silently successful subscription.
+func TestSubscribeMalformedAckIsReported(t *testing.T) {
+	link := newFakeLink(t, func(conn net.Conn, _ string) {
+		conn.Write([]byte("this is not JSON\n"))
+	})
+
+	if _, err := Subscribe(link.path, fast(nil)); err == nil || !strings.Contains(err.Error(), "malformed ack") {
+		t.Fatalf("err = %v, want a malformed-ack error", err)
+	}
+}
+
+// TestSubscribeWithoutPluginGivesUp: no socket (pig-bg-tasks not
+// installed) means no subscription, after roughly the dial window — the
+// detection failure this feature relies on.
+func TestSubscribeWithoutPluginGivesUp(t *testing.T) {
+	endpoint := filepath.Join(t.TempDir(), "pig-sandbox-absent.sock")
+	start := time.Now()
+	_, err := Subscribe(endpoint, Options{
+		DialWindow:   200 * time.Millisecond,
+		DialInterval: 20 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "no pig-bg-tasks link") {
+		t.Fatalf("err = %v, want a missing-link error", err)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("gave up after %v, want it to wait out the dial window", elapsed)
+	}
+}
+
+// TestSubscribeStoppedIsNotAFailure: session_shutdown during the dial
+// window abandons the attempt with ErrStopped, promptly.
+func TestSubscribeStoppedIsNotAFailure(t *testing.T) {
+	stop := make(chan struct{})
+	close(stop)
+	start := time.Now()
+	_, err := Subscribe(filepath.Join(t.TempDir(), "pig-sandbox-absent.sock"), Options{
+		DialWindow:   30 * time.Second,
+		DialInterval: 10 * time.Millisecond,
+		Stop:         stop,
+	})
+	if !errors.Is(err, ErrStopped) {
+		t.Fatalf("err = %v, want ErrStopped", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("stopped attempt took %v, want it prompt", elapsed)
+	}
+}
+
+// TestEndpointMatchesTheRustLink: both ends derive the socket path from
+// the session id with the same character rules, or they never meet.
+func TestEndpointMatchesTheRustLink(t *testing.T) {
+	want := filepath.Join(os.TempDir(), "pig-sandbox-abc-123_.sock")
+	if got := Endpoint("abc-123_"); got != want {
+		t.Fatalf("Endpoint = %q, want %q", got, want)
+	}
+	// Path characters are replaced one-for-one, exactly as safe_id does.
+	if got := Endpoint("a b/../c"); got != filepath.Join(os.TempDir(), "pig-sandbox-a-b----c.sock") {
+		t.Fatalf("Endpoint(hostile id) = %q", got)
+	}
+	// An empty session id becomes "-", never an empty file name.
+	if got := Endpoint(""); got != filepath.Join(os.TempDir(), "pig-sandbox--.sock") {
+		t.Fatalf("Endpoint(empty) = %q", got)
+	}
+}

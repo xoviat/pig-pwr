@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.2.0] - 2026-11-25
+
+- **Background-task holds via pig-bg-tasks' busy events**: at `session_start`
+  pig-pwr now subscribes to the plugin's link socket for this session
+  (`<os temp dir>/pig-sandbox-<safe session id>.sock`,
+  `{"v":1,"op":"watch-tasks"}`) and keeps the machine awake while the plugin
+  reports a running task — a background command still running after the turn
+  settles no longer lets the machine sleep mid-work. The subscription **is**
+  the feature detection: a session without the plugin has no socket, and a
+  plugin older than 0.3.5 refuses with `unknown op "watch-tasks"`; either way
+  pig-pwr logs one line and only the run's hold applies. No install or version
+  inspection anywhere. The dial window is 30 s (the plugin starts its
+  listener inside its own `session_start`, in the host's order), the ack's
+  busy snapshot holds immediately, and a closed subscription drops the reason
+  so a stale busy state cannot hold.
+- **Two hold reasons, combined before the platform** (`internal/awake/reasons.go`):
+  the agent run and pig-bg-tasks' busy state are independent, so
+  `agent_settled` no longer releases a hold the background tasks still need,
+  and only the last reason down lets the machine sleep. The `⚡` footer line
+  follows the combined state; `pig-pwr.display` applies per reason.
+- New `internal/bgtasks` client — endpoint derivation mirroring the Rust
+  `safe_id`/`socket_dir`, handshake, event stream — tested against a real
+  AF_UNIX server (ack snapshot, both flip directions, link close, refusal
+  reporting, absent-socket give-up, prompt stop) plus an opt-in live probe of
+  a real session (`PIG_PWR_LIVE_LINK=1`). `internal/awake` gains the
+  reason-combination tests; `npm test`/CI now cover `./internal/...`.
+- The `/pig-pwr` status command is removed; the `⚡` footer line is the status
+  surface.
+
 ## [0.1.1] - 2026-11-21
 
 - The held status line is now the `⚡` icon instead of the full
