@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1] - 2026-11-27
+
+- **Diagnostics no longer touch stderr**: the host forwards an extension's
+  stderr onto the terminal, where the `pig-pwr:` lines landed on top of the
+  TUI. Every diagnostic now goes to the extension log (`PIG_EXT_LOG`) the
+  host already keeps for load and crash diagnostics — opened `O_APPEND` like
+  the host's and the SDK's handles, so concurrent writers never clobber each
+  other — and is dropped, not printed, when no log is named.
+
 ## [0.2.0] - 2026-11-25
 
 - **Background-task holds via pig-bg-tasks' busy events**: at `session_start`

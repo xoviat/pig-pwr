@@ -2,8 +2,6 @@ package pig_pwr
 
 import (
 	"errors"
-	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -11,6 +9,7 @@ import (
 
 	"example.com/pig-pwr/internal/awake"
 	"example.com/pig-pwr/internal/bgtasks"
+	"example.com/pig-pwr/internal/diag"
 )
 
 // taskWatch is one pig-bg-tasks busy subscription. It owns the reader
@@ -78,7 +77,7 @@ func (w *taskWatch) Stop() {
 		select {
 		case <-w.done:
 		case <-time.After(2 * time.Second):
-			fmt.Fprintln(os.Stderr, "pig-pwr: task watch did not stop within 2s; the engine stop still releases the hold")
+			diag.Logf("task watch did not stop within 2s; the engine stop still releases the hold")
 		}
 	})
 }
@@ -95,7 +94,7 @@ func (w *taskWatch) run(ctx sdk.Context, sessionID string, reasons *awake.Reason
 		// Expected whenever pig-bg-tasks is absent or too old: one line of
 		// context, and background-task holds simply stay off.
 		w.setState("inactive")
-		fmt.Fprintln(os.Stderr, "pig-pwr: pig-bg-tasks busy-watch inactive:", err)
+		diag.Logf("pig-bg-tasks busy-watch inactive: %v", err)
 		return
 	}
 	w.setLive(watch)
@@ -108,7 +107,7 @@ func (w *taskWatch) run(ctx sdk.Context, sessionID string, reasons *awake.Reason
 	default:
 	}
 	w.setState("watching")
-	fmt.Fprintf(os.Stderr, "pig-pwr: busy-watch on pig-bg-tasks (busy=%v)\n", watch.Busy)
+	diag.Logf("busy-watch on pig-bg-tasks (busy=%v)", watch.Busy)
 
 	// The ack is a snapshot: a task already running counts from now.
 	setTasks(ctx, reasons, watch.Busy)
@@ -125,7 +124,7 @@ func (w *taskWatch) run(ctx sdk.Context, sessionID string, reasons *awake.Reason
 	if w.State() != "stopped" {
 		w.setState("ended")
 	}
-	fmt.Fprintln(os.Stderr, "pig-pwr: pig-bg-tasks busy-watch ended")
+	diag.Logf("pig-bg-tasks busy-watch ended")
 }
 
 // setTasks records one pig-bg-tasks busy state as a hold reason, reading

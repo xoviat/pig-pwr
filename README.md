@@ -100,8 +100,10 @@ installs or version numbers:
 3. Anything else means no background-task hold and nothing else changes: no
    socket (plugin not installed, link down) after the dial window, a refusal
    such as `unknown op "watch-tasks"` (plugin older than 0.3.5), or a
-   malformed ack. The reason is logged to stderr, the run's hold is
-   unaffected, and pig-pwr stays exactly as it was before.
+   malformed ack. The reason is written to the extension log the host keeps
+   (`PIG_EXT_LOG`) — never stderr, which the host forwards onto the terminal
+   the TUI is drawn on — the run's hold is unaffected, and pig-pwr stays
+   exactly as it was before.
 4. A closed subscription (session end, plugin reload) drops the reason: a
    busy state nobody can retract must not keep the machine up.
 
@@ -158,6 +160,7 @@ extensions/pig-pwr/               # the Go extension (identity: pig-pwr)
     platform_other.go             # probe fails, everything no-ops
     awake_test.go                 # call-sequence tests with a fake backend
     reasons_test.go               # reason-combination contract
+  internal/diag/                  # diagnostics → extension log (PIG_EXT_LOG), never stderr
   internal/bgtasks/               # the pig-bg-tasks link subscription client
     bgtasks.go                    # endpoint derivation, handshake, event stream
     bgtasks_test.go               # fake link server: ack, flips, refusal, absence

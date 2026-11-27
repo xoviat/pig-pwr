@@ -22,13 +22,12 @@
 package pig_pwr
 
 import (
-	"fmt"
-	"os"
 	"sync/atomic"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
 	"example.com/pig-pwr/internal/awake"
+	"example.com/pig-pwr/internal/diag"
 )
 
 // statusKey is the footer status line shown while the system is held awake.
@@ -43,7 +42,7 @@ func Extension() *sdk.Extension {
 	ext := sdk.New("pig-pwr")
 
 	engine := awake.New(func(message string) {
-		fmt.Fprintln(os.Stderr, "pig-pwr:", message)
+		diag.Logf("%s", message)
 	})
 
 	// The combined hold lives outside the handlers: it is written by the
@@ -69,7 +68,7 @@ func Extension() *sdk.Extension {
 			ctx.Notify("pig-pwr: "+err.Error()+" — staying idle-safe (no keep-awake here)", "warn")
 			return nil, nil
 		}
-		fmt.Fprintln(os.Stderr, "pig-pwr: armed with", engine.Platform())
+		diag.Logf("armed with %s", engine.Platform())
 		// The pig-bg-tasks busy-watch. Detecting the plugin is the
 		// subscription itself: no link socket (not installed) or a refused
 		// op (too old for watch-tasks) leaves this watch inactive and the
