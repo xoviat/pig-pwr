@@ -89,7 +89,9 @@ and **the subscription itself is the detection** — pig-pwr never inspects
 installs or version numbers:
 
 1. At `session_start` it derives this session's socket the way the plugin does
-   (`<os temp dir>/pig-sandbox-<safe session id>.sock`) and dials it for up to
+   (`<os temp dir>/pig-sandbox-<safe session id>.sock`, or the plugin's
+   salted-hash `p<hash>` fallback when that readable name would overrun the
+   platform's socket-address cap — pig-bg-tasks ≥ 0.3.7) and dials it for up to
    30 s — the plugin starts its listener inside its own `session_start`, whose
    order relative to pig-pwr's is the host's to choose.
 2. It sends `{"v":1,"op":"watch-tasks"}` and reads the ack. An `ok:true`

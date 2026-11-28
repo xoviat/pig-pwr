@@ -2,6 +2,8 @@ package bgtasks
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"os"
@@ -222,5 +224,123 @@ func TestEndpointMatchesTheRustLink(t *testing.T) {
 	// An empty session id becomes "-", never an empty file name.
 	if got := Endpoint(""); got != filepath.Join(os.TempDir(), "pig-sandbox--.sock") {
 		t.Fatalf("Endpoint(empty) = %q", got)
+	}
+}
+
+// The salt must match the Rust ENDPOINT_SALT exactly: both ends hash
+// salt‖session id, so a divergence here means no socket on the other side.
+const wantEndpointSalt = "pig-bg-tasks.link.endpoint.v1:"
+
+// saltedHex is sha256(wantEndpointSalt‖sessionID) in lowercase hex —
+// recomputed in the test rather than calling the production helper, so a
+// bug in endpointIn cannot hide behind itself.
+func saltedHex(sessionID string) string {
+	h := sha256.Sum256([]byte(wantEndpointSalt + sessionID))
+	return hex.EncodeToString(h[:])
+}
+
+// TestEndpointHashedFallbackForOverLongIDs: when the readable name would
+// overrun the socket-address cap (a long id, or a deep temp dir), the
+// plugin falls back to a salted hash of the id — pig-pwr must derive the
+// very same name or the busy-watch dials a socket nobody bound.
+func TestEndpointHashedFallbackForOverLongIDs(t *testing.T) {
+	id := strings.Repeat("x", 200)
+	dir := strings.Repeat("d", 30)
+	got := endpointIn(dir, id)
+
+	// The fallback is the salted hash, not the raw id: `p` + 16 hex +
+	// `.sock`, under the cap, deterministic.
+	hexID := saltedHex(id)
+	want := filepath.Join(dir, "p"+hexID[:16]+".sock")
+	if got != want {
+		t.Fatalf("endpointIn(long id) = %q, want %q", got, want)
+	}
+	if !fits(got) {
+		t.Fatalf("fallback endpoint %q is %d bytes, want it under the cap", got, len(got))
+	}
+	if strings.Contains(filepath.Base(got), "x") {
+		t.Fatalf("fallback %q leaks the raw id", got)
+	}
+	// Salt-scoped: the unsalted hash another extension would derive from
+	// the same id must NOT be our name.
+	unsalted := sha256.Sum256([]byte(id))
+	if name := filepath.Base(got); strings.Contains(name, hex.EncodeToString(unsalted[:])[:16]) {
+		t.Fatalf("fallback %q contains the unsalted hash", name)
+	}
+	if again := endpointIn(dir, id); again != got {
+		t.Fatalf("derivation is not deterministic: %q vs %q", got, again)
+	}
+}
+
+// TestEndpointHashedFallbackFitsADeepTempDir: a macOS-shaped deep
+// $TMPDIR (49 bytes) plus a uuid overflows the readable name; the hashed
+// fallback must still fit under the same cap both ends enforce.
+func TestEndpointHashedFallbackFitsADeepTempDir(t *testing.T) {
+	// Build the deep dir exactly as the Rust test does rather than
+	// hand-counting a literal.
+	base := string(filepath.Separator) + "var" + string(filepath.Separator) + "folders" + string(filepath.Separator) + "xx" + string(filepath.Separator)
+	dir := base + strings.Repeat("y", 49-len(base)-1) + "T"
+	if len(dir) != 49 {
+		t.Fatalf("deep dir is %d bytes, want 49 (macOS $TMPDIR shape)", len(dir))
+	}
+	id := "018f2c3d-4e5b-7a8b-9c0d-1e2f3a4b5c6d" // uuidv7, 36 chars
+	readable := filepath.Join(dir, "pig-sandbox-"+id+".sock")
+	if fits(readable) {
+		t.Fatalf("test setup: readable %q fits, want it to overflow", readable)
+	}
+	got := endpointIn(dir, id)
+	if !fits(got) {
+		t.Fatalf("endpoint %q is %d bytes, want it under the cap", got, len(got))
+	}
+	name := filepath.Base(got)
+	if !strings.HasPrefix(name, "p") || !strings.HasSuffix(name, ".sock") {
+		t.Fatalf("fallback name = %q, want p<hash>.sock", name)
+	}
+	if want := "p" + saltedHex(id)[:16] + ".sock"; name != want {
+		t.Fatalf("fallback name = %q, want %q", name, want)
+	}
+}
+
+// TestEndpointShrinksToFitTheTempDir: when the full fallback name
+// (`p`+16 hex+`.sock`) does not fit, the hash shrinks char by char —
+// without the suffix, never below the 8-char minimum — instead of losing
+// the link.
+func TestEndpointShrinksToFitTheTempDir(t *testing.T) {
+	id := "018f2c3d-4e5b-7a8b-9c0d-1e2f3a4b5c6d"
+	hexID := saltedHex(id)
+	// 85 bytes of dir: the readable name (139) and the full fallback
+	// (108) both overflow, `p`+15 hex (102) overflows, and `p`+12 hex
+	// (99) is the first form under the cap.
+	dir := strings.Repeat("d", 85)
+	got := endpointIn(dir, id)
+	want := filepath.Join(dir, "p"+hexID[:12])
+	if got != want {
+		t.Fatalf("endpointIn(tight dir) = %q, want %q", got, want)
+	}
+	if !fits(got) {
+		t.Fatalf("shrunk endpoint %q is %d bytes, want it under the cap", got, len(got))
+	}
+	if name := filepath.Base(got); !strings.HasPrefix(name, "p") || strings.Contains(name, ".sock") {
+		t.Fatalf("shrunk name = %q, want a bare p<hash> with no suffix", name)
+	}
+}
+
+// TestEndpointRefusedWhenEvenTheHashOverflows: below the minimum hashed
+// name the endpoint stays over the cap — both ends derive the same
+// over-long name and refuse it identically (no link, never two ends
+// meeting at different paths).
+func TestEndpointRefusedWhenEvenTheHashOverflows(t *testing.T) {
+	id := "sess-1"
+	dir := strings.Repeat("d", maxEndpointBytes)
+	got := endpointIn(dir, id)
+	if fits(got) {
+		t.Fatalf("endpoint %q fits, want it over the cap so both ends refuse it", got)
+	}
+	want := filepath.Join(dir, "p"+saltedHex(id)[:minHashedHex])
+	if got != want {
+		t.Fatalf("endpointIn(absurd dir) = %q, want %q", got, want)
+	}
+	if again := endpointIn(dir, id); again != got {
+		t.Fatalf("refusal is not deterministic: %q vs %q", got, again)
 	}
 }

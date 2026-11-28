@@ -19,13 +19,30 @@ import (
 // starting a background task in that window shows `busy=true`, and its
 // completion `busy=false`. A session without pig-bg-tasks simply finds no
 // socket and reports that: the same detection the extension performs.
+// Both endpoint forms are probed: the readable `pig-sandbox-*.sock` and
+// the plugin's salted-hash fallback `p<16 hex>.sock` (an over-long
+// readable name gets no socket of that shape at all).
 func TestLiveLink(t *testing.T) {
 	if os.Getenv("PIG_PWR_LIVE_LINK") != "1" {
 		t.Skip("set PIG_PWR_LIVE_LINK=1 to probe a real pig-bg-tasks session")
 	}
-	paths, err := filepath.Glob(filepath.Join(os.TempDir(), "pig-sandbox-*.sock"))
-	if err != nil {
-		t.Fatalf("glob: %v", err)
+	patterns := []string{
+		filepath.Join(os.TempDir(), "pig-sandbox-*.sock"),
+		filepath.Join(os.TempDir(), "p[0-9a-f]*.sock"),
+	}
+	seen := map[string]bool{}
+	var paths []string
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatalf("glob %s: %v", pattern, err)
+		}
+		for _, p := range matches {
+			if !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
 	}
 	live := 0
 	for _, path := range paths {

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.2] - 2026-11-28
+
+- **Link endpoint follows pig-bg-tasks' hashed fallback** (plugin ≥ 0.3.7):
+  when the readable `<os temp dir>/pig-sandbox-<safe id>.sock` name would
+  overrun the platform's socket-address cap (a long session id, or a temp dir
+  as deep as macOS's `$TMPDIR`), the plugin now binds a salted sha256 of the
+  id instead of refusing. `internal/bgtasks` derives the very same name —
+  readable first, then `p<16 hex>.sock`, shrinking to the bytes the temp dir
+  leaves (never below 8 hex), both ends salted with the plugin's constant —
+  so the busy-watch still meets the plugin where it listens; only a temp dir
+  so deep that even the minimum hashed name cannot fit gets no link, refused
+  identically on both sides, as before.
+- The package now carries `repository`/`bugs`/`homepage` pointing at
+  <https://github.com/xoviat/pig-pwr>.
+
 ## [0.2.1] - 2026-11-27
 
 - **Diagnostics no longer touch stderr**: the host forwards an extension's

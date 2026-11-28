@@ -1,8 +1,10 @@
 // Package bgtasks subscribes to a pig-bg-tasks session's task busy-state
 // notifications over the plugin's own link socket.
 //
-// The wire is one JSON object per line on
-// `<os temp dir>/pig-sandbox-<safe session id>.sock`:
+// The wire is one JSON object per line on this session's link socket —
+// `<os temp dir>/pig-sandbox-<safe session id>.sock`, or the plugin's
+// salted-hash fallback (`p<hash>`) when that name would overrun the
+// platform's socket-address cap:
 //
 //	{"v":1,"op":"watch-tasks"}                       ← this request
 //	{"v":1,"ok":true,"busy":true|false}              ← the ack snapshot
@@ -17,6 +19,8 @@ package bgtasks
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,11 +53,73 @@ const (
 // not a failure to report.
 var ErrStopped = errors.New("subscription attempt stopped")
 
+const (
+	// maxEndpointBytes mirrors the Rust link's MAX_ENDPOINT_BYTES: an
+	// endpoint at or over this length cannot bind or connect (Windows
+	// AF_UNIX `sun_path` is 108 bytes including the terminator, macOS's
+	// usable `sun_path` is 103), so both ends refuse a name over it.
+	maxEndpointBytes = 100
+	// endpointSalt is the plugin-constant prefix (pig-bg-tasks'
+	// ENDPOINT_SALT) mixed into the session id before hashing, so the
+	// shortened name stays in that plugin's own namespace and can never
+	// collide with another extension's socket derived from the same id.
+	endpointSalt = "pig-bg-tasks.link.endpoint.v1:"
+	// minHashedHex is the shortest hashed name a shrink may land on:
+	// `p` + 8 hex chars (32 bits of the salted id) — far more concurrent
+	// sessions than one machine can run, and below this the endpoint
+	// stays over the cap and is refused.
+	minHashedHex = 8
+)
+
 // Endpoint derives this session's link socket exactly as pig-bg-tasks
-// does — `<os temp dir>/pig-sandbox-<safe id>.sock`. The location is
-// agreed on by both sides, never passed.
+// does: the readable `<os temp dir>/pig-sandbox-<safe id>.sock` while that
+// name fits the platform's socket-address cap, otherwise the plugin's
+// salted-hash fallback (`p<sha256(ENDPOINT_SALT‖id)…>` shrunk to the
+// bytes the temp dir leaves). Both ends derive the path from the session
+// id alone through this same function; the location is agreed on, never
+// passed.
 func Endpoint(sessionID string) string {
-	return filepath.Join(os.TempDir(), "pig-sandbox-"+safeID(sessionID)+".sock")
+	return endpointIn(os.TempDir(), sessionID)
+}
+
+// endpointIn is [Endpoint] against an explicit socket directory — the seam
+// tests use to shape over-long ids and deep temp dirs without touching the
+// process-global environment. It never touches the filesystem.
+func endpointIn(dir, sessionID string) string {
+	// Readable name first: the id stays visible in the path whenever it
+	// fits (the normal case — uuids fit a shallow temp dir).
+	readable := filepath.Join(dir, "pig-sandbox-"+safeID(sessionID)+".sock")
+	if fits(readable) {
+		return readable
+	}
+	// Salted hash of the id, shrunk to whatever bytes this directory
+	// leaves. Deterministic and derived on both ends, so pig-pwr and
+	// pig-bg-tasks still meet; the salt keeps the name in that plugin's
+	// own namespace.
+	sum := sha256.Sum256([]byte(endpointSalt + sessionID))
+	hexID := hex.EncodeToString(sum[:])
+	// `p` + 16 hex + `.sock` (22 bytes) while there is room for it…
+	if full := filepath.Join(dir, "p"+hexID[:16]+".sock"); fits(full) {
+		return full
+	}
+	// …then the hash alone, shrinking to the room the dir leaves, never
+	// below minHashedHex characters.
+	for keep := 15; keep >= minHashedHex; keep-- {
+		if name := filepath.Join(dir, "p"+hexID[:keep]); fits(name) {
+			return name
+		}
+	}
+	// Even the minimum does not fit this temp dir: hand back a name that
+	// cannot bind — both ends refuse it identically (no link at all,
+	// rather than two ends meeting at different paths).
+	return filepath.Join(dir, "p"+hexID[:minHashedHex])
+}
+
+// fits mirrors the Rust link's fits: a path at or over maxEndpointBytes
+// bytes cannot bind or connect, so it is refused on both ends instead of
+// being dialed.
+func fits(path string) bool {
+	return len(path) < maxEndpointBytes
 }
 
 // safeID mirrors the Rust link's safe_id: only [0-9A-Za-z_-] survive, and
