@@ -10,6 +10,14 @@
     "power"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xoviat/pig-pwr.git"
+  },
+  "homepage": "https://github.com/xoviat/pig-pwr#readme",
+  "bugs": {
+    "url": "https://github.com/xoviat/pig-pwr/issues"
+  },
   "files": [
     "extensions",
     "README.md",
