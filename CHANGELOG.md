@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.3] - 2026-12-17
+
+- **Thirty-second release grace for the last hold reason**: when every reason
+drops (a settled run with no task running, or the last background task
+finishing), the platform release is delayed by 30 s instead of firing
+immediately, and a reason that comes back inside the window — the resume turn
+a task's completion queues, which re-takes the run reason milliseconds later
+— cancels it. Releasing instantly raced that resume: the idle timer had
+already expired during the hold, so Windows began an idle sleep ~73 ms after
+the release (before the completion notification had even landed), suspended
+the resume's in-flight request, and slept until woken by hand; the session
+woke to `Error: Request timed out.` and then `getaddrinfo ENOTFOUND
+openrouter.ai` on the next attempt. `session_shutdown` and `Clear` still
+release immediately — a session that is over has no resume to protect.
+
 ## [0.2.2] - 2026-11-28
 
 - **Link endpoint follows pig-bg-tasks' hashed fallback** (plugin ≥ 0.3.7):

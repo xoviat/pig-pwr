@@ -38,7 +38,8 @@ pig -e ./pig-pwr/extensions/pig-pwr   # or load it for one run
 
 Then start a session (or `/reload`) and check the footer: while a run is
 active — or pig-bg-tasks reports a running task — the status line shows the
-`⚡` icon, and it clears as soon as everything settles.
+`⚡` icon, and it clears once everything has settled and the 30-second
+release grace has elapsed.
 
 A Go extension builds on first use, so the host needs a Go toolchain
 (`pig setup go` installs one). Later loads come from the build cache.
@@ -74,13 +75,21 @@ break a session.
 | `agent_settled` | drop that reason (a run settles on abort and error too) |
 | `task-busy busy=true` (subscription) | add pig-bg-tasks' busy state as a second hold reason |
 | `task-busy busy=false`, or the link closes | drop that reason; the run's reason is untouched |
-| `session_shutdown`, `/reload` | stop the subscription, clear every reason, and join the owner goroutine |
+| last reason down | release after a 30-second grace; a reason coming back inside the window cancels the release |
+| `session_shutdown`, `/reload` | stop the subscription, clear every reason (immediately — no grace), and join the owner goroutine |
 | process exit | the OS clears it: Windows drops the thread's state, macOS/Linux children watch the extension's pid and exit with it |
 
 "Working" means a run is active, `agent_start` → `agent_settled`, including
 long tool executions — **or** pig-bg-tasks has at least one task running. The
 two reasons are combined before they reach the platform: releasing one never
-releases the other, and only the last reason down lets the machine sleep.
+releases the other, and only the last reason down lets the machine sleep — and
+only after a 30-second grace. A background task's completion drops the task
+reason and queues the resume turn that re-takes the run reason milliseconds
+later; releasing instantly raced that resume and let the OS commit to an idle
+sleep inside the gap (suspending the resume's request in flight), so the hold
+now survives the window and a reason returning inside it cancels the release.
+`session_shutdown` releases immediately: a session that is over has no resume
+left to protect.
 
 ## pig-bg-tasks busy-watch
 

@@ -14,6 +14,14 @@
 //	session_shutdown  stop the subscription, clear every reason, join the
 //	                  owner goroutine
 //
+// The last reason down releases after a 30-second grace
+// (awake.releaseGrace): a task's completion drops the task reason and
+// queues the resume that re-takes the run reason milliseconds later, and
+// releasing instantly can let the OS commit to an idle sleep inside that
+// gap — suspending the resume's in-flight request. A reason that comes
+// back inside the window cancels the release; session_shutdown still
+// releases immediately.
+//
 // Handlers only record intent and return; the platform work happens on one
 // long-lived goroutine owned by the engine, and every failure is logged and
 // swallowed so pig-pwr can never break the run it watches. The two hold

@@ -3,15 +3,39 @@ package awake
 import (
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
-// states records every status report the Reasons combiner emits.
+// newTestReasons builds a combiner with the release grace turned off: the
+// grace has its own tests, the rest exercise the original contract.
+func newTestReasons(engine *Engine, onChange func(bool)) *Reasons {
+	reasons := NewReasons(engine, onChange)
+	reasons.releaseDelay = 0
+	return reasons
+}
+
+// states records every status report the Reasons combiner emits. The
+// release report can arrive from the grace timer's goroutine, so the
+// recorder locks like any other shared state.
 type states struct {
+	mu   sync.Mutex
 	held []bool
 }
 
-func (s *states) onChange(held bool) { s.held = append(s.held, held) }
+func (s *states) onChange(held bool) {
+	s.mu.Lock()
+	s.held = append(s.held, held)
+	s.mu.Unlock()
+}
+
+// reports returns the reports so far.
+func (s *states) reports() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.held...)
+}
 
 // waitForCalls waits until the backend has recorded at least n calls: the
 // combiner only records intent, and the keeper applies it asynchronously.
@@ -28,7 +52,7 @@ func TestReasonsCombineRunAndTasks(t *testing.T) {
 	backend := &fake{}
 	engine := newEngine(nil, backend.platform(true))
 	report := &states{}
-	reasons := NewReasons(engine, report.onChange)
+	reasons := newTestReasons(engine, report.onChange)
 
 	reasons.Set(ReasonRun, true, false)
 	waitForCalls(t, backend, 1)
@@ -64,8 +88,8 @@ func TestReasonsCombineRunAndTasks(t *testing.T) {
 	if got, want := backend.snapshot(), []string{"acquire:system", "release"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
-	if want := []bool{true, false}; !reflect.DeepEqual(report.held, want) {
-		t.Fatalf("status reports = %v, want %v", report.held, want)
+	if want := []bool{true, false}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want %v", report.reports(), want)
 	}
 }
 
@@ -75,7 +99,7 @@ func TestReasonsTasksAloneHold(t *testing.T) {
 	backend := &fake{}
 	engine := newEngine(nil, backend.platform(true))
 	report := &states{}
-	reasons := NewReasons(engine, report.onChange)
+	reasons := newTestReasons(engine, report.onChange)
 
 	reasons.Set(ReasonTasks, true, false)
 	waitForCalls(t, backend, 1)
@@ -84,8 +108,8 @@ func TestReasonsTasksAloneHold(t *testing.T) {
 	}
 	reasons.Set(ReasonTasks, false, false)
 	waitForCalls(t, backend, 2)
-	if want := []bool{true, false}; !reflect.DeepEqual(report.held, want) {
-		t.Fatalf("status reports = %v, want %v", report.held, want)
+	if want := []bool{true, false}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want %v", report.reports(), want)
 	}
 }
 
@@ -95,7 +119,7 @@ func TestReasonsTasksAloneHold(t *testing.T) {
 func TestReasonsDisplayFollowsTheActiveReason(t *testing.T) {
 	backend := &fake{}
 	engine := newEngine(nil, backend.platform(true))
-	reasons := NewReasons(engine, nil)
+	reasons := newTestReasons(engine, nil)
 
 	reasons.Set(ReasonRun, true, false)
 	waitForCalls(t, backend, 1)
@@ -128,7 +152,7 @@ func TestReasonsFailSoftWithoutBackend(t *testing.T) {
 	backend := &fake{probeErr: errors.New("no backend here")}
 	engine := newEngine(nil, backend.platform(true))
 	report := &states{}
-	reasons := NewReasons(engine, report.onChange)
+	reasons := newTestReasons(engine, report.onChange)
 
 	reasons.Set(ReasonRun, true, false)
 	reasons.Set(ReasonTasks, true, true)
@@ -145,8 +169,8 @@ func TestReasonsFailSoftWithoutBackend(t *testing.T) {
 	if got := backend.snapshot(); len(got) != 0 {
 		t.Fatalf("platform calls after Clear = %v, want none", got)
 	}
-	if len(report.held) != 0 {
-		t.Fatalf("status reports = %v, want none", report.held)
+	if len(report.reports()) != 0 {
+		t.Fatalf("status reports = %v, want none", report.reports())
 	}
 }
 
@@ -156,7 +180,7 @@ func TestReasonsClearReleasesEveryReason(t *testing.T) {
 	backend := &fake{}
 	engine := newEngine(nil, backend.platform(true))
 	report := &states{}
-	reasons := NewReasons(engine, report.onChange)
+	reasons := newTestReasons(engine, report.onChange)
 
 	reasons.Set(ReasonRun, true, false)
 	reasons.Set(ReasonTasks, true, false)
@@ -167,8 +191,8 @@ func TestReasonsClearReleasesEveryReason(t *testing.T) {
 	if want := []string{"acquire:system", "release"}; !reflect.DeepEqual(backend.snapshot(), want) {
 		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
 	}
-	if want := []bool{true, false}; !reflect.DeepEqual(report.held, want) {
-		t.Fatalf("status reports = %v, want %v", report.held, want)
+	if want := []bool{true, false}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want %v", report.reports(), want)
 	}
 }
 
@@ -178,7 +202,7 @@ func TestReasonsIdempotent(t *testing.T) {
 	backend := &fake{}
 	engine := newEngine(nil, backend.platform(true))
 	report := &states{}
-	reasons := NewReasons(engine, report.onChange)
+	reasons := newTestReasons(engine, report.onChange)
 
 	reasons.Set(ReasonTasks, true, false)
 	waitForCalls(t, backend, 1)
@@ -190,7 +214,104 @@ func TestReasonsIdempotent(t *testing.T) {
 	if want := []string{"acquire:system"}; !reflect.DeepEqual(backend.snapshot(), want) {
 		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
 	}
-	if want := []bool{true}; !reflect.DeepEqual(report.held, want) {
-		t.Fatalf("status reports = %v, want %v", report.held, want)
+	if want := []bool{true}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want %v", report.reports(), want)
+	}
+}
+
+// TestReasonsReleaseGrace: the last reason down keeps the hold for the
+// grace window — the window a task's completion gives the resume turn to
+// re-take the run reason — and only an untouched window lets go.
+func TestReasonsReleaseGrace(t *testing.T) {
+	backend := &fake{}
+	engine := newEngine(nil, backend.platform(true))
+	report := &states{}
+	reasons := NewReasons(engine, report.onChange)
+	reasons.releaseDelay = 200 * time.Millisecond
+
+	reasons.Set(ReasonTasks, true, false)
+	waitForCalls(t, backend, 1)
+
+	// Last reason down: the release is armed, not applied.
+	reasons.Set(ReasonTasks, false, false)
+	settle() // 50 ms into the 200 ms window
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls during grace = %v, want the hold kept %v", got, want)
+	}
+	if !reasons.Held() {
+		t.Fatal("Held() = false during the grace window")
+	}
+	if want := []bool{true}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want the status kept until release %v", report.reports(), want)
+	}
+
+	// The resume lands inside the window: it cancels the release and the
+	// hold simply continues — no release, no re-acquire.
+	reasons.Set(ReasonRun, true, false)
+	settle()
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls after the resume = %v, want no release/re-acquire %v", got, want)
+	}
+
+	// The replaced window must never fire, even past its old deadline.
+	time.Sleep(300 * time.Millisecond)
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls after the old deadline = %v, want the hold kept %v", got, want)
+	}
+	if !reasons.Held() {
+		t.Fatal("Held() = false after the cancelled window's deadline")
+	}
+
+	// Settling for real arms a fresh window, and this one runs to its end.
+	reasons.Set(ReasonRun, false, false)
+	waitForCalls(t, backend, 2)
+	if want := []string{"acquire:system", "release"}; !reflect.DeepEqual(backend.snapshot(), want) {
+		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
+	}
+	if want := []bool{true, false}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want %v", report.reports(), want)
+	}
+}
+
+// TestReasonsClearDuringGraceReleasesNow: session shutdown must not wait
+// out a pending grace window — nothing may keep the machine up after the
+// session ends.
+func TestReasonsClearDuringGraceReleasesNow(t *testing.T) {
+	backend := &fake{}
+	engine := newEngine(nil, backend.platform(true))
+	report := &states{}
+	reasons := NewReasons(engine, report.onChange) // the production 30 s grace
+
+	reasons.Set(ReasonTasks, true, false)
+	waitForCalls(t, backend, 1)
+	reasons.Set(ReasonTasks, false, false) // window armed
+	settle()
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls during grace = %v, want the hold kept %v", got, want)
+	}
+
+	reasons.Clear()
+	waitForCalls(t, backend, 2)
+	if want := []string{"acquire:system", "release"}; !reflect.DeepEqual(backend.snapshot(), want) {
+		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
+	}
+	if want := []bool{true, false}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want %v", report.reports(), want)
+	}
+
+	// The cancelled window stays silent afterwards.
+	settle()
+	if got, want := backend.snapshot(), []string{"acquire:system", "release"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls after Clear = %v, want no further call %v", got, want)
+	}
+}
+
+// TestReasonsDefaultGraceIsThirtySeconds pins the production window: long
+// enough for the resume a task's completion queues to land and re-take
+// the hold.
+func TestReasonsDefaultGraceIsThirtySeconds(t *testing.T) {
+	reasons := NewReasons(&Engine{}, nil)
+	if reasons.releaseDelay != 30*time.Second {
+		t.Fatalf("release delay = %v, want 30s", reasons.releaseDelay)
 	}
 }
